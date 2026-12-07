@@ -444,8 +444,8 @@ This project is licensed under the **MIT License** — see the [`LICENSE`](./LIC
 The fastest way to ask questions, suggest ideas, or report issues is through **GitHub Issues** on this repository. Fill in the other contact details below as you prefer, as the project maintainer:
 
 - **Issues/Discussion**: use the *Issues* tab on this GitHub repository
-- **Maintainer**: `<your name/username>`
-- **Email** *(optional)*: `<your contact email>`
+- **Maintainer**: Andrew
+- **Email** *(optional)*: andrewcreator466@gmail.com
 
 ---
 
