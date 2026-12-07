@@ -445,7 +445,7 @@ The fastest way to ask questions, suggest ideas, or report issues is through **G
 
 - **Issues/Discussion**: use the *Issues* tab on this GitHub repository
 - **Maintainer**: Andrew
-- **Email** *(optional)*: andrewcreator466@gmail.com
+- **Email**: andrewcreator466@gmail.com
 
 ---
 
