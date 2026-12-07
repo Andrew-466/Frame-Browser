@@ -1,20 +1,24 @@
 """FindBar, BookmarkBar (dengan overflow chevron), DownloadShelf."""
 from __future__ import annotations
 
+import time
+from pathlib import Path
+
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal, QTimer, QEvent
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PyQt6.QtWebEngineCore import QWebEngineDownloadRequest
-from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu,
-    QProgressBar, QPushButton, QSizePolicy, QToolButton, QVBoxLayout,
-    QWidget,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from .core import human_size
+from .download_logic import SpeedMeter, file_kind
+from .downloads import request_status, set_dl_state, status_text
 from .icons import (
-    SVG_ARROW_DOWN, SVG_ARROW_UP, SVG_CHEVRON_RIGHT, SVG_CLOSE,
-    icon_from_svg,
+    SVG_ARROW_DOWN, SVG_ARROW_UP, SVG_CHEVRON_RIGHT, SVG_CLOSE, SVG_FOLDER,
+    file_icon, icon_from_svg,
 )
 from .theme import THEMES
 
@@ -287,10 +291,45 @@ class BookmarkBar(QFrame):
         self.store.bookmarks_changed.emit()
 
 
+class _ElidedLabel(QLabel):
+    """QLabel yang memotong teks di tengah ("abc…xyz.rar") sesuai lebar."""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self._full = ""
+        # Ignored: lebar ditentukan layout, bukan panjang teks
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        self.set_full_text(text)
+
+    def set_full_text(self, text: str) -> None:
+        self._full = text
+        self.setToolTip(text)
+        self._elide()
+
+    def _elide(self) -> None:
+        w = max(self.width(), 40)
+        self.setText(
+            self.fontMetrics().elidedText(
+                self._full, Qt.TextElideMode.ElideMiddle, w
+            )
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._elide()
+
+
 class ShelfItem(QFrame):
-    def __init__(self, req: QWebEngineDownloadRequest, parent=None) -> None:
+    _TERMINAL = ("done", "failed", "cancelled")
+
+    def __init__(self, req: QWebEngineDownloadRequest, manager=None,
+                 parent=None) -> None:
         super().__init__(parent)
         self.req = req
+        self._manager = manager
+        self._meter = SpeedMeter()
+        self._status = ""
         self.setFrameShape(QFrame.Shape.NoFrame)
 
         lay = QVBoxLayout(self)
@@ -299,21 +338,41 @@ class ShelfItem(QFrame):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.name = QLabel(req.downloadFileName())
+
+        self.kind_icon = QLabel()
+        self.kind_icon.setFixedSize(20, 20)
+        self.kind_icon.setPixmap(
+            file_icon(file_kind(req.downloadFileName()), 20).pixmap(20, 20)
+        )
+        top.addWidget(self.kind_icon)
+
+        self.name = _ElidedLabel(req.downloadFileName())
         self.name.setStyleSheet("font-size: 12px; font-weight: 600;")
-        self.name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         top.addWidget(self.name, 1)
 
         self.info = QLabel("")
         self.info.setStyleSheet("font-size: 11px; color: #888888;")
+        self.info.setMinimumWidth(0)
+        self.info.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+        )
         top.addWidget(self.info)
+
+        self.folder = QToolButton()
+        self.folder.setToolTip("Show in folder")
+        self.folder.setAutoRaise(True)
+        self.folder.setFixedSize(22, 22)
+        self.folder.setIcon(icon_from_svg(SVG_FOLDER, color="#888888", size=14))
+        self.folder.clicked.connect(self._open_folder)
+        self.folder.hide()
+        top.addWidget(self.folder)
 
         self.cancel = QToolButton()
         self.cancel.setToolTip("Cancel")
         self.cancel.setAutoRaise(True)
         self.cancel.setFixedSize(22, 22)
         self.cancel.setIcon(icon_from_svg(SVG_CLOSE, color="#888888", size=14))
-        self.cancel.clicked.connect(req.cancel)
+        self.cancel.clicked.connect(self._cancel)
         top.addWidget(self.cancel)
 
         lay.addLayout(top)
@@ -323,66 +382,124 @@ class ShelfItem(QFrame):
         self.bar.setRange(0, 100)
         lay.addWidget(self.bar)
 
-        req.receivedBytesChanged.connect(self._upd)
+        # receivedBytesChanged sengaja TIDAK dipakai: terlalu sering.
+        # Progres/kecepatan diperbarui oleh `tick()` (dipanggil shelf).
         req.totalBytesChanged.connect(self._upd)
         req.stateChanged.connect(self._upd)
+        paused_sig = getattr(req, "isPausedChanged", None)
+        if paused_sig is not None:
+            paused_sig.connect(self._upd)
         self._upd()
 
-    def _upd(self):
-        total = self.req.totalBytes()
-        got = self.req.receivedBytes()
+    @property
+    def status(self) -> str:
+        return self._status
+
+    def is_finished(self) -> bool:
+        return self._status in self._TERMINAL
+
+    def tick(self) -> None:
+        if not self.is_finished():
+            self._upd()
+
+    def _cancel(self, *_):
+        if self._manager is not None:
+            self._manager.user_cancel(self.req)
+        else:
+            self.req.cancel()
+
+    def _open_folder(self, *_):
+        try:
+            d = self.req.downloadDirectory()
+        except (AttributeError, RuntimeError):
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(d))))
+
+    def _upd(self, *_):
+        req = self.req
+        status = request_status(req, self._manager)
+        total = req.totalBytes()
+        got = req.receivedBytes()
+        now = time.monotonic()
+        if status == "downloading":
+            speed = self._meter.update(got, now)
+        else:
+            self._meter.reset(got, now)
+            speed = 0.0
+
         if total > 0:
             self.bar.setRange(0, 100)
             self.bar.setValue(int(got * 100 / total))
-            self.info.setText(f"{human_size(got)} / {human_size(total)}")
-        else:
+        elif status == "downloading":
             self.bar.setRange(0, 0)
-            self.info.setText(human_size(got))
-        state = self.req.state()
-        if state == QWebEngineDownloadRequest.DownloadState.DownloadCompleted:
-            self.bar.setRange(0, 100); self.bar.setValue(100)
-            self.info.setText("Done")
-            self.cancel.setEnabled(False)
-            self.cancel.setIcon(icon_from_svg(SVG_CLOSE, color="#4caf50", size=14))
-        elif state in (
-            QWebEngineDownloadRequest.DownloadState.DownloadCancelled,
-            QWebEngineDownloadRequest.DownloadState.DownloadInterrupted,
-        ):
-            self.info.setText("Failed / cancelled")
-            self.cancel.setEnabled(False)
+        else:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(0)
+        if status == "done":
+            self.bar.setRange(0, 100)
+            self.bar.setValue(100)
+
+        self.info.setText(
+            status_text(req, status, speed, self._manager, compact=True)
+        )
+        self.info.setToolTip(
+            f"{human_size(got)} / {human_size(total)}" if total > 0 else ""
+        )
+        set_dl_state(self.bar, status)
+        self._status = status
+        self.cancel.setEnabled(status not in self._TERMINAL)
+        self.folder.setVisible(status == "done")
 
 
 class DownloadShelf(QFrame):
     show_all_requested = pyqtSignal()
 
+    _MAX_VISIBLE_ROWS = 3
+    _MIN_HEIGHT = 60
+    _MARGIN_V = 6
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setMinimumHeight(60)
-        self.setMaximumHeight(100)
-        self.setFixedHeight(70)
+        self.setFixedHeight(self._MIN_HEIGHT)
         self.items: list[ShelfItem] = []
+        self._manager = None
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 6, 10, 6)
         lay.setSpacing(8)
 
         left = QVBoxLayout(); left.setSpacing(2)
-        title = QLabel("Downloads")
-        title.setStyleSheet("font-size: 12px; font-weight: 600;")
-        left.addWidget(title)
+        self.title = QLabel("Downloads")
+        self.title.setStyleSheet("font-size: 12px; font-weight: 600;")
+        left.addWidget(self.title)
         self.show_all = QPushButton("Show all")
         self.show_all.setFixedHeight(22)
         self.show_all.setStyleSheet("font-size: 11px; padding: 2px 10px;")
         self.show_all.clicked.connect(self.show_all_requested.emit)
         left.addWidget(self.show_all)
         left.addStretch(1)
-        left_wrap = QWidget(); left_wrap.setLayout(left); left_wrap.setFixedWidth(90)
+        left_wrap = QWidget(); left_wrap.setLayout(left)
+        left_wrap.setFixedWidth(150)
         lay.addWidget(left_wrap)
 
-        self.inner = QVBoxLayout(); self.inner.setSpacing(2); self.inner.addStretch(1)
-        inner_wrap = QWidget(); inner_wrap.setLayout(self.inner)
-        lay.addWidget(inner_wrap, 1)
+        self.inner = QVBoxLayout()
+        self.inner.setSpacing(2)
+        self.inner.setContentsMargins(0, 0, 0, 0)
+        self.inner.addStretch(1)
+        inner_wrap = QWidget()
+        inner_wrap.setLayout(self.inner)
+        inner_wrap.setStyleSheet("background: transparent;")
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.setWidget(inner_wrap)
+        lay.addWidget(self._scroll, 1)
 
         close_btn = QToolButton()
         close_btn.setToolTip("Hide")
@@ -397,34 +514,75 @@ class DownloadShelf(QFrame):
         self._auto_hide.setInterval(3500)
         self._auto_hide.timeout.connect(self._maybe_hide)
 
+        # Satu timer untuk semua baris: progres/kecepatan/ETA.
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(500)
+        self._tick_timer.timeout.connect(self._tick)
+
+    def set_manager(self, manager) -> None:
+        self._manager = manager
+        manager.changed.connect(self._refresh)
+
     def add_download(self, req: QWebEngineDownloadRequest) -> None:
-        item = ShelfItem(req)
+        item = ShelfItem(req, self._manager)
         self.inner.insertWidget(self.inner.count() - 1, item)
         self.items.append(item)
+        self._fit_height()
         self.show()
         self._auto_hide.stop()
+        if not self._tick_timer.isActive():
+            self._tick_timer.start()
+        self._refresh()
 
         def _cleanup(*_):
             QTimer.singleShot(2000, self._maybe_hide)
 
         req.stateChanged.connect(_cleanup)
 
-    def _maybe_hide(self) -> None:
-        all_done = all(
-            it.req.state() in (
-                QWebEngineDownloadRequest.DownloadState.DownloadCompleted,
-                QWebEngineDownloadRequest.DownloadState.DownloadCancelled,
-                QWebEngineDownloadRequest.DownloadState.DownloadInterrupted,
-            )
-            for it in self.items
+    def _tick(self) -> None:
+        for it in self.items:
+            it.tick()
+        self._refresh_title()
+
+    def _refresh(self, *_) -> None:
+        for it in self.items:
+            it._upd()
+        self._refresh_title()
+
+    def _refresh_title(self) -> None:
+        queued = (
+            self._manager.counts()["queued"] if self._manager is not None
+            else sum(1 for it in self.items if it.status == "queued")
         )
-        if all_done:
+        self.title.setText(
+            f"Downloads · {queued} queued" if queued else "Downloads"
+        )
+
+    def _fit_height(self) -> None:
+        """Tinggi shelf mengikuti jumlah unduhan; lebih dari
+        `_MAX_VISIBLE_ROWS` baris -> area unduhan bisa di-scroll."""
+        if not self.items:
+            self.setFixedHeight(self._MIN_HEIGHT)
+            return
+        row = max(it.sizeHint().height() for it in self.items)
+        rows = min(len(self.items), self._MAX_VISIBLE_ROWS)
+        content = rows * row + (rows - 1) * self.inner.spacing()
+        frame = 2 * self.frameWidth()
+        self.setFixedHeight(
+            max(self._MIN_HEIGHT, content + 2 * self._MARGIN_V + frame)
+        )
+
+    def _maybe_hide(self) -> None:
+        # Antre / menyambung ulang / dijeda BUKAN selesai: jangan disembunyikan.
+        if all(it.is_finished() for it in self.items):
             self.hide_shelf()
 
     def hide_shelf(self) -> None:
         self.hide()
+        self._tick_timer.stop()
         for it in list(self.items):
             self.inner.removeWidget(it)
             it.setParent(None)
             it.deleteLater()
         self.items.clear()
+        self._fit_height()

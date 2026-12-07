@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 APP_NAME = "Frame"
-DEFAULT_HOME = "https://www.google.com"
+DEFAULT_HOME = "frame://newtab"
 SCHEME = b"frame"
 
 # ── Logging ──────────────────────────────────────────────────────────
@@ -21,6 +21,70 @@ if not log.handlers:
     _h.setFormatter(logging.Formatter("[Frame] %(levelname)s: %(message)s"))
     log.addHandler(_h)
     log.setLevel(logging.INFO)
+
+
+def redact_url(url: str, max_len: int = 160) -> str:
+    """URL aman untuk log: buang userinfo, query, dan fragment (sering
+    berisi token unduhan / sesi). Query yang dibuang ditandai `?…`."""
+    try:
+        parts = urlparse((url or "").strip())
+    except ValueError:
+        return "<invalid-url>"
+    if not parts.scheme:
+        return (url or "")[:max_len]
+    host = parts.hostname or ""
+    if parts.port:
+        host += f":{parts.port}"
+    out = f"{parts.scheme}://{host}{parts.path}" if host else (
+        f"{parts.scheme}:{parts.path[:40]}"
+    )
+    if parts.query:
+        out += "?…"
+    return out if len(out) <= max_len else out[:max_len - 1] + "…"
+
+
+_FILE_HANDLER_TAG = "_frame_file_handler"
+
+
+def log_dir() -> Path:
+    return data_dir() / "logs"
+
+
+def log_path() -> Path:
+    return log_dir() / "frame.log"
+
+
+def setup_file_logging(
+    path: Path | None = None, max_bytes: int = 512 * 1024, backups: int = 2,
+) -> Path | None:
+    """Tulis log ke file (rotasi: frame.log, frame.log.1, ...). Aman
+    dipanggil berulang. Mengembalikan path file, atau None bila gagal."""
+    from logging.handlers import RotatingFileHandler
+    target = Path(path) if path is not None else log_path()
+    for h in log.handlers:
+        if getattr(h, _FILE_HANDLER_TAG, False):
+            return Path(h.baseFilename)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(
+            target, maxBytes=max_bytes, backupCount=backups, encoding="utf-8",
+        )
+    except OSError as exc:
+        log.warning("Tidak bisa membuat file log (%s): %s", target, exc)
+        return None
+    fh.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S",
+    ))
+    setattr(fh, _FILE_HANDLER_TAG, True)
+    log.addHandler(fh)
+    return target
+
+
+def teardown_file_logging() -> None:
+    for h in list(log.handlers):
+        if getattr(h, _FILE_HANDLER_TAG, False):
+            log.removeHandler(h)
+            h.close()
 
 
 # ── i18n ─────────────────────────────────────────────────────────────
@@ -175,17 +239,6 @@ def pre_init_should_use_low_end() -> bool:
     return False
 
 
-def pre_init_aggressive_process() -> bool:
-    """Read `aggressive_process_mode` from frame_data.json before
-    QApplication is created (needed to build Chromium flags).
-
-    Default: True — this mode has no visible feature loss, so we opt
-    users in unless they've explicitly disabled it.
-    """
-    settings = _read_settings_raw()
-    return bool(settings.get("aggressive_process_mode", True))
-
-
 # ── Search engines ───────────────────────────────────────────────────
 SEARCH_ENGINES = {
     "Google":     {"action": "https://www.google.com/search",   "param": "q"},
@@ -216,6 +269,154 @@ def is_safe_url(url: str) -> bool:
     return scheme in SAFE_SCHEMES
 
 
+# ── Navigation policy ────────────────────────────────────────────────
+# Skema yang dibuka lewat aplikasi OS (mail client, dialer, dll.).
+OS_SCHEMES = frozenset({"mailto", "tel", "sms", "magnet", "bitcoin"})
+
+# Skema tambahan yang hanya diizinkan di level halaman (bukan address
+# bar): `blob:` dibatasi Chromium ke origin pembuatnya, `chrome-error`
+# dipakai halaman error internal Chromium.
+_PAGE_EXTRA_SCHEMES = frozenset({"blob", "chrome-error"})
+
+
+def nav_decision(url: str, *, is_main_frame: bool, user_initiated: bool) -> str:
+    """Putuskan nasib navigasi: "allow", "block", atau "os".
+
+    - Sub-frame: selalu "allow" (dibatasi Chromium sendiri).
+    - Main-frame dengan skema OS (mailto:, tel:, ...): "os" hanya kalau
+      dipicu pengguna (klik/ketik); selain itu "block" supaya halaman
+      tidak bisa membuka handler OS lewat redirect/script.
+    - Main-frame lain: "allow" hanya kalau skema di allowlist.
+    """
+    if not is_main_frame:
+        return "allow"
+    try:
+        scheme = urlparse(url.strip()).scheme.lower()
+    except ValueError:
+        return "block"
+    if scheme in OS_SCHEMES:
+        return "os" if user_initiated else "block"
+    if is_safe_url(url) or scheme in _PAGE_EXTRA_SCHEMES:
+        return "allow"
+    return "block"
+
+
+def ad_navigation_blocked(
+    *, host_is_ad: bool, is_main_frame: bool, user_initiated: bool,
+    is_popup_first_load: bool, spawned_popup_recently: bool = False,
+) -> bool:
+    """Blokir navigasi main-frame ke host iklan bila:
+    - tidak dipicu pengguna (redirect/script otomatis), ATAU
+    - ini muat pertama sebuah popup/tab baru yang dibuka halaman
+      (pengguna tidak mungkin "sengaja" membuka jaringan iklan lewat
+      popup; ini menangkap klik yang dibajak overlay iklan).
+    - tab ini baru saja membuka popup (tab-under): satu klik dibajak untuk
+      membuka konten di tab baru sambil mengalihkan tab asal ke iklan,
+      jadi klik itu tidak lagi dianggap "dipicu pengguna".
+    Ketik URL / klik link di tab biasa ke host iklan tetap diizinkan.
+    """
+    if not (is_main_frame and host_is_ad):
+        return False
+    return (
+        is_popup_first_load or spawned_popup_recently or not user_initiated
+    )
+
+
+# Berapa lama setelah input asli (mouse/keyboard/sentuh) sebuah navigasi
+# masih dianggap "dipicu pengguna".
+GESTURE_WINDOW_S = 1.5
+
+
+class GestureClock:
+    """Mencatat waktu input pengguna ASLI terakhir pada sebuah view.
+
+    Klik sintetis dari JavaScript (`link.click()`) tidak menghasilkan
+    event mouse/keyboard di sisi Qt, sedangkan klik sungguhan ya. Jadi
+    navigasi bertipe "klik link" hanya dipercaya kalau ada input asli
+    dalam `window` detik terakhir.
+    """
+
+    def __init__(self) -> None:
+        self._last: float | None = None
+        # Input asli yang benar-benar terjadi di view INI (tidak termasuk
+        # yang diwariskan dari tab asal lewat `inherit`).
+        self._own: float | None = None
+
+    def mark(self, now: float | None = None) -> None:
+        self._last = self._own = time.monotonic() if now is None else now
+
+    def own_recent(
+        self, window: float = GESTURE_WINDOW_S, now: float | None = None
+    ) -> bool:
+        """Seperti `recent`, tapi hanya menghitung input di view ini sendiri.
+
+        Dipakai untuk tab popup: klik yang membuka popup tidak boleh ikut
+        "membenarkan" lompatan berikutnya di dalam popup itu.
+        """
+        if self._own is None:
+            return False
+        now = time.monotonic() if now is None else now
+        return 0 <= now - self._own <= window
+
+    def recent(
+        self, window: float = GESTURE_WINDOW_S, now: float | None = None
+    ) -> bool:
+        if self._last is None:
+            return False
+        now = time.monotonic() if now is None else now
+        return 0 <= now - self._last <= window
+
+    def inherit(self, other: "GestureClock") -> None:
+        """Ambil catatan dari clock lain (mis. tab baru dari klik di tab asal)."""
+        if other._last is not None and (
+            self._last is None or other._last > self._last
+        ):
+            self._last = other._last
+
+
+# ── Download safety ──────────────────────────────────────────────────
+_RISKY_EXTENSIONS = frozenset({
+    ".exe", ".msi", ".msix", ".msixbundle", ".appx", ".bat", ".cmd", ".com",
+    ".scr", ".pif", ".cpl", ".lnk", ".reg", ".ps1", ".psm1", ".vbs", ".vbe",
+    ".js", ".jse", ".wsf", ".wsh", ".hta", ".jar", ".dll", ".sys", ".gadget",
+    ".sh", ".run", ".appimage", ".deb", ".rpm", ".dmg", ".pkg", ".app",
+    ".command", ".apk",
+})
+
+
+def is_risky_download(filename: str) -> bool:
+    """True kalau ekstensi file bisa dieksekusi langsung oleh OS.
+
+    Spasi/titik di akhir nama dibuang dulu (Windows mengabaikannya, jadi
+    `evil.exe.` atau `evil.exe ` tetap berbahaya).
+    """
+    name = (filename or "").strip().rstrip(". ").lower()
+    dot = name.rfind(".")
+    return dot != -1 and name[dot:] in _RISKY_EXTENSIONS
+
+
+# ── CLI arguments ────────────────────────────────────────────────────
+_LOCAL_VIEWABLE = frozenset({
+    ".html", ".htm", ".xhtml", ".shtml", ".mht", ".mhtml", ".pdf", ".svg",
+    ".xml", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+})
+
+
+def normalize_cli_url(arg: str) -> str:
+    """Ubah argumen CLI berupa path file lokal menjadi URL `file://`.
+
+    Dipanggil di proses PENGIRIM (cwd-nya yang benar untuk path relatif).
+    Argumen lain dikembalikan apa adanya.
+    """
+    try:
+        p = Path(arg)
+        if p.suffix.lower() in _LOCAL_VIEWABLE and p.is_file():
+            return p.resolve().as_uri()
+    except (OSError, ValueError):
+        pass
+    return arg
+
+
 # ── Helpers ──────────────────────────────────────────────────────────
 def human_size(n: int) -> str:
     n = float(n or 0)
@@ -236,34 +437,18 @@ def fmt_time(ts: float) -> str:
     return time.strftime("%d %b %Y · %H:%M", time.localtime(ts))
 
 # ── Chromium flags ───────────────────────────────────────────────────
-NORMAL_FLAGS = " ".join([
-    "--disable-gpu-shader-disk-cache",
-])
-
-LOW_END_FLAGS = " ".join([
-    "--disable-gpu-shader-disk-cache",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-default-apps",
-    "--disable-domain-reliability",
-    "--disable-sync",
-    "--disable-extensions",
-    "--disable-client-side-phishing-detection",
-    "--disable-breakpad",
-    "--disable-dev-shm-usage",
-    "--renderer-process-limit=2",
-    "--process-per-site",
-    "--disk-cache-size=52428800",
-    "--media-cache-size=10485760",
-    "--enable-low-end-device-mode",
-])
-
 # ══════════════════════════════════════════════════════════════════════
 #  Chromium flags — tiered
 # ══════════════════════════════════════════════════════════════════════
 # Base flags — always on. Currently just GPU shader disk cache.
+# `ParallelDownloading`: satu file besar dipecah ke beberapa koneksi Range
+# bila server mendukung. Di Chromium baru ini sudah aktif default; flag
+# eksplisit hanya jaga-jaga. CATATAN: Chromium hanya membaca SATU
+# `--enable-features`; kalau menambah feature lain, gabung di flag ini
+# (pisahkan dengan koma), jangan menambah `--enable-features` kedua.
 _BASE_FLAGS = [
     "--disable-gpu-shader-disk-cache",
+    "--enable-features=ParallelDownloading",
 ]
 
 # WebRTC leak protection — stop WebRTC from leaking local IPs.
@@ -303,12 +488,12 @@ _LOW_END_EXTRA_FLAGS = [
     "--enable-low-end-device-mode",
 ]
 
-
 def build_chromium_flags(
     *,
     low_end: bool,
     webrtc_protection: bool = True,
     aggressive_process: bool = True,
+    disable_gpu: bool = False,
 ) -> str:
     """Build QTWEBENGINE_CHROMIUM_FLAGS in tiers.
 
@@ -324,6 +509,8 @@ def build_chromium_flags(
     if aggressive_process:
         flags.extend(_SAFE_PROCESS_FLAGS)
         flags.extend(_V8_HEAP_FLAGS)
+    if disable_gpu:
+        flags.append("--disable-gpu")      # driver/Qt bermasalah: render lewat CPU
     if low_end:
         flags.extend(_LOW_END_EXTRA_FLAGS)
     return " ".join(flags)

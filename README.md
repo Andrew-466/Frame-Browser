@@ -45,11 +45,14 @@ Frame tries to strike a middle ground: it still runs on a mature, secure Chromiu
 
 | Category | Features |
 |---|---|
-| **Performance** | Low-End Mode (WebGL/PDF viewer disabled, renderer process limits), automatic system RAM detection, auto-suspend for idle tabs with a domain whitelist |
-| **Tabs & Navigation** | Multi-tab with pin, duplicate, reopen closed tab (`Ctrl+Shift+T`), session + scroll-position restore, tab strip merged into the title bar (Chrome-style) |
-| **Privacy & Security** | Host-list based AdBlocker, private browsing window (in-memory cache, no persistent cookies), WebRTC IP-leak protection, URL scheme whitelist (blocks `javascript:`, `data:`, `vbscript:`, etc.), per-site permission manager (camera/microphone/location/notifications) |
-| **Interface** | Dark/light theme, frameless window with a custom title bar + glow border effect, bookmark bar with an overflow menu, find-in-page, toast notifications |
-| **Convenience** | Bookmarks, history (max. 5,000 entries), download manager — all with built-in UI |
+| **Performance** | Low-End Mode (WebGL/PDF viewer disabled, renderer process limits), automatic system RAM detection, auto-suspend for idle tabs with a domain whitelist, optional GPU switch (Hardware acceleration), memory log in `frame.log` |
+| **Tabs & Navigation** | Multi-tab with pin, duplicate, reopen closed tab (`Ctrl+Shift+T`), session + scroll-position restore, tab strip merged into the title bar (Chrome-style), media controls when you hover a tab |
+| **Privacy & Security** | EasyList-based AdBlocker (network rules + cosmetic filters, auto-update), private browsing window (in-memory cache, no persistent cookies), WebRTC IP-leak protection, URL scheme whitelist (blocks `javascript:`, `data:`, `vbscript:`, etc.), per-site permission manager (camera/microphone/location/notifications) |
+| **Password Manager** | Encrypted vault (AES-256-GCM) with *device* protection (Windows DPAPI, auto-unlock) or *master password* (Argon2id), floating autofill / save-password boxes, built-in **2FA authenticator** (TOTP, with live code and countdown), encrypted backup & restore (`.framebak`) |
+| **Interface** | 9 themes (Dark, Light, Midnight, Nord, Forest, Violet, AMOLED, Paper, Rose) picked from preview cards, new-tab styles and animations, frameless window with custom title bar + glow border, small clock + date in the title bar, right-side utilities sidebar (up to 6 pinned tools), animated switches, bookmark bar with overflow menu, find-in-page, toast notifications |
+| **Media** | Hover a tab that plays audio/video → card with play/pause, progress and a **mini screen** (small always-on-top window with the video) |
+| **Translate** | Page translation in place (Google web endpoint, your own LibreTranslate server, or fully **offline** with Argos models), selected-text translation dialog |
+| **Convenience** | Bookmarks, history (max. 5,000 entries), download manager with queue/retry, quick notes (all notes also open in a tab) — all with built-in UI |
 | **OS Integration** | Can be registered as a default-browser candidate (Windows/Linux), single-instance with IPC (a link clicked from another app is forwarded to the already-open window instead of opening a new one) |
 
 ### 🛠️ Core Technologies
@@ -61,7 +64,7 @@ Frame tries to strike a middle ground: it still runs on a mature, secure Chromiu
 - **[PyInstaller](https://pyinstaller.org/)** — standalone build packaging (`.exe`/binary)
 - **GitHub Actions** — CI, running the test matrix on Ubuntu/Windows/macOS × Python 3.10/3.12
 
-> Frame does **not** use an external database or backend server — all data (bookmarks, history, session, settings) is stored locally as JSON files in the user's data directory. No `.env` file is required to run this project.
+> Frame does **not** use an external database or backend server — all data (bookmarks, history, session, settings) is stored locally as JSON files in the user's data directory (on Windows: `%APPDATA%\Frame\Frame`). Saved logins live in a separate encrypted file, `vault.json`. No `.env` file is required to run this project.
 
 ---
 
@@ -81,8 +84,12 @@ Make sure the following are in place before installing:
 
 - `PyQt6 >= 6.6`
 - `PyQt6-WebEngine >= 6.6`
+- `cryptography >= 42.0` (vault encryption)
+- `argon2-cffi >= 23.1` (master-password key derivation)
+- `tldextract >= 5.1` (matching saved logins to sites)
+- `psutil >= 5.9` (memory log)
 - *(optional, dev)* `pytest >= 7.0`
-- *(optional, perf)* `psutil >= 5.9`
+- *(optional, offline translation)* `ctranslate2` and `sentencepiece`
 
 ### Additional system libraries (Linux only)
 
@@ -131,8 +138,6 @@ pip install -e .
 # If you also want to run the test suite (dev)
 pip install -e ".[dev]"
 
-# If you want more accurate RAM detection (optional)
-pip install -e ".[perf]"
 ```
 
 Running `pip install -e .` reads `pyproject.toml`, installs `PyQt6`/`PyQt6-WebEngine`, and registers the `frame` command as an entry point (see the `[project.scripts]` section in `pyproject.toml`).
@@ -201,12 +206,44 @@ The build output will appear in the `dist/` folder.
 - **Windows**: run `python scripts/install_windows_default.py` and follow the on-screen instructions (import the generated `.reg` file, then manually select Frame via *Settings → Apps → Default apps* — Windows doesn't allow apps to change the default browser automatically).
 - **Linux**: use a standard `.desktop` file (`xdg-settings set default-web-browser frame.desktop`).
 
+### 🧰 Utilities sidebar (right edge)
+
+A slim bar on the right holds up to **6 pinned tools**. Use the sliders button at the bottom of the bar (*Choose utilities*) to tick which tools are pinned; the *Tools* menu lists all of them.
+
+- **Translate page / selection** – page text is replaced in place, so the original fonts, CSS and layout stay (click again to restore; *Translate to* picks the language). Selected text (right-click → *Translate selection*) opens a small dialog with automatic source-language detection. Engines (Settings): `google` (unofficial web endpoint, no API key), `server` (your own LibreTranslate URL) or `offline` (Argos models, runs on 127.0.0.1; needs `ctranslate2` + `sentencepiece` and a downloaded language pair).
+- **Pick color from page** – freeze the visible page, click a pixel to copy it as HEX / RGB / HSL (`Tab` switches the format).
+- **Measure pixels** – drag a rectangle to read its size; the size is copied to the clipboard.
+- **Quick note / All notes** – a scratchpad saved automatically to `quick_note.txt`; *All notes* opens them in a tab.
+- **Downloads**, **Clear cache now** (HTTP cache only; cookies/logins stay) and **Log memory now**.
+
+### 🔑 Password Manager (`Ctrl+Shift+P`)
+
+- **Vault**: stored in `vault.json`, AES-256-GCM. Choose *device* protection (key wrapped by Windows DPAPI, opens automatically — any program running as the same Windows user could decrypt it) or a **master password** (Argon2id; locks after `password_manager_autolock_sec`, default 300 s).
+- **Save & autofill**: after you submit a login form a small floating box asks *Save / Not now*. When you focus a login field, a floating box lists matching accounts. Offered on `https://` pages (and `localhost`) only.
+- **2FA authenticator**: paste the setup key (or an `otpauth://` link) into the *2FA key* field of a credential. The list shows a live 6-digit code (HMAC-SHA1, 30 s) with a countdown; copy it with one click. Codes depend on a correct system clock (Windows: `w32tm /resync` in an admin terminal).
+- **Backup & restore**: export everything to an encrypted `.framebak` file (protected by a password you choose); import merges and skips entries that already exist.
+
+### 🎬 Media on tabs & mini screen
+
+Hover a tab for ~0.4 s: if the page has audio/video, a card appears under the tab with the title, a progress bar, **play/pause** and **mini screen**. The mini screen moves the page into a small, draggable, resizable always-on-top window that shows only the video (use *Back* to return). Works on `http(s)` pages. On sites that wrap the video in complicated layers, some of the page may stay visible around the video.
+
+### 🕒 Title-bar clock
+
+A small clock sits next to the window buttons; hover it for the full date (day, date, month, year).
+
 ### Basic usage examples
 
 | Action | How |
 |---|---|
 | New tab | `Ctrl+T` or click the `+` icon |
 | Reopen the last closed tab | `Ctrl+Shift+T` |
+| Address bar | `Ctrl+L` |
+| Bookmark page / toggle bookmark bar | `Ctrl+D` / `Ctrl+Shift+B` |
+| History / Downloads | `Ctrl+H` / `Ctrl+J` |
+| Zoom in / out / reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| DevTools | `F12` |
+| Password Manager | `Ctrl+Shift+P` |
+| Back / Forward | `Alt+←` / `Alt+→` |
 | Switch tabs | `Ctrl+Tab` / click a tab |
 | Find in page | `Ctrl+F` |
 | Private window | ☰ menu → *New Private Window* |
@@ -227,6 +264,8 @@ browser3/
 │   ├── tab_container.py        # Decouples QTabBar from QStackedWidget (tabs in title bar)
 │   ├── titlebar.py             # Custom title bar (drag, resize, window buttons)
 │   ├── chrome.py               # Frameless window chrome + glow border effect
+│   ├── downloads.py            # DownloadManager: queue + auto-retry
+│   ├── download_logic.py       # Pure logic (scheduler, ETA, file kinds) — unit-tested
 │   ├── ui_bars.py              # FindBar, BookmarkBar (with overflow), DownloadShelf
 │   ├── theme.py                # Theme colors, QSS stylesheet, Qt palette
 │   ├── icons.py                # SVG icon → QIcon rendering (DPI-aware, cached)
@@ -240,7 +279,21 @@ browser3/
 │   ├── singleton.py            # Single-instance IPC (QLocalServer/QLocalSocket)
 │   ├── spinner.py              # Spinning loading indicator on tabs
 │   ├── toast.py                # Non-blocking toast notifications
-│   └── data/                   # Static assets: adblock_hosts.txt, icons, i18n strings
+│   ├── sidebar.py              # Right-side utilities bar (pinned tools)
+│   ├── media.py                # Tab-hover media card + mini screen
+│   ├── vault.py / passwords.py # Encrypted vault, credential logic
+│   ├── totp.py                 # 2FA codes (RFC 6238)
+│   ├── dpapi.py                # Windows DPAPI wrapper (device protection)
+│   ├── password_bridge.py      # QWebChannel bridge for autofill
+│   ├── autofill_popup.py       # Floating autofill list
+│   ├── save_prompt.py          # Floating save-password box
+│   ├── switch.py               # Animated on/off switch widget
+│   ├── theme_picker.py         # Theme preview cards
+│   ├── translate.py, pagetranslate.py, offline.py, offline_ui.py  # Translation (online/offline)
+│   ├── picker.py, colorutil.py, noteio.py, tools_ui.py             # Color picker, ruler, notes
+│   ├── memlog.py, memmonitor.py                                    # Memory log
+│   ├── devtools.py             # F12 DevTools window
+│   └── data/                   # Static assets: adblock_hosts.txt, autofill.js, qwebchannel.js, icons, i18n
 ├── scripts/                     # Support scripts (Windows default-browser registration)
 ├── tests/                       # Unit tests (pytest)
 ├── run_frame.py                 # Dedicated entry point for PyInstaller
@@ -290,7 +343,19 @@ Handles the <code>featurePermissionRequested</code> signal from <code>QWebEngine
 <details>
 <summary><strong>frame/adblock.py</strong> — Ad blocker</summary>
 
-A simple AdBlocker based on host matching from <code>frame/data/adblock_hosts.txt</code>, extendable (overridable) via a <code>filters.txt</code> file in the user's data directory. Active in every mode, including private browsing.
+Three layers: the built-in host list (<code>frame/data/adblock_hosts.txt</code>), <strong>EasyList</strong> network rules (downloaded and refreshed automatically; unsupported rule types are counted and skipped) and <strong>cosmetic filters</strong> (element hiding). Extendable via <code>filters.txt</code> in the user's data directory. Active in every mode, including private browsing.
+</details>
+
+<details>
+<summary><strong>frame/vault.py</strong> — Password vault</summary>
+
+AES-256-GCM storage with two protectors: Windows DPAPI (device) or Argon2id master password. Also implements the encrypted <code>.framebak</code> export/import (merge, skipping existing entries). <code>VaultLocked</code> is a separate error from <code>VaultError</code> so the UI can show the unlock page.
+</details>
+
+<details>
+<summary><strong>frame/media.py</strong> — Media card & mini screen</summary>
+
+<code>MediaHover</code> polls the hovered tab's page (read-only JavaScript) once per second while visible. <code>MiniPlayer</code> temporarily re-parents the tab's web view into a small always-on-top window and injects CSS so the <code>&lt;video&gt;</code> fills it; <em>Back</em> restores everything. A diagnostic line (<code>Layar mini: …</code>) is written to <code>frame.log</code>.
 </details>
 
 > Every module has a docstring at the top of the file briefly explaining its responsibility — open the relevant file directly for details on each function/class's parameters and return values.
@@ -299,13 +364,9 @@ A simple AdBlocker based on host matching from <code>frame/data/adblock_hosts.tx
 
 ## 🧪 Testing
 
-This project has unit tests under `tests/`, covering:
+This project has ~30 test files under `tests/`, covering among others: AdBlocker and EasyList parsing, permissions, store, suspend manager, URL safety and navigation policy, downloads, vault (encryption, master password, backup), TOTP (RFC 6238 vectors), autofill policy and bridge, translation, offline engine, memory log, color utilities, notes, window snap and the title-bar clock.
 
-- `test_adblock.py` — AdBlocker host matching & filter parsing
-- `test_permissions.py` — permission decision logic, persistence, private mode
-- `test_store.py` — bookmarks, history, top sites, JSON I/O
-- `test_suspend_manager.py` — whitelist, toggling, async "dirty form" detection
-- `test_url_safety.py` — allowed URL scheme validation
+> Tests that import QtWebEngine need a working PyQt6-WebEngine install (a normal desktop setup, or the Linux libraries listed above).
 
 Run the whole suite:
 
@@ -321,11 +382,19 @@ There's also an optional `.pre-commit-config.yaml` that runs `pytest` automatica
 
 ## ⚠️ Known Limitations
 
-- **WebRTC**: Frame restricts ICE candidates to public interfaces only (`--force-webrtc-ip-handling-policy=default_public_interface_only`) to close the classic "WebRTC leak" that exposes your real IP while a VPN is active. Can be turned off from *Settings → Privacy*.
+- **WebRTC**: Frame restricts ICE candidates to public interfaces only (`--force-webrtc-ip-handling-policy=default_public_interface_only`) to close the classic "WebRTC leak" that exposes your real IP while a VPN is active. Always on; to disable it, launch with your own `QTWEBENGINE_CHROMIUM_FLAGS` (Frame will then warn that its defaults, including this protection, are not applied).
 - **User-Agent**: Frame **deliberately does not spoof** the QtWebEngine User-Agent. Spoofing the UA without also adjusting Client Hints can make the fingerprint even more distinctive, and doesn't solve fingerprinting from other signals (TLS ClientHello, canvas/WebGL, font list, etc.) anyway.
 - **DNS**: DNS queries go out in plaintext to the OS resolver (no built-in DNS-over-HTTPS yet). This matches the default behavior of most other browsers.
 - **Default permissions**: All web permission requests (camera, microphone, location, etc.) are **denied by default** unless the user explicitly grants them.
-- **Not a full browser replacement**: no extensions, no cross-device bookmark sync, and no integrated password manager yet — good for personal use/experimentation, not yet ideal as a general user's daily-driver browser.
+- **Renderer process limit**: by default Frame caps Chromium at 2 renderer processes (`--renderer-process-limit=2 --process-per-site`) to save RAM. Once the cap is reached, different sites can share a process, which weakens isolation. Turn it off in *Settings → Performance & Resources* (restart required).
+- **Autofill**: only offered on `https://` pages (and `localhost`); the floating list appears when you focus a login field. In *device* protection mode the vault key is bound to your Windows account (DPAPI): any program running as the same user can decrypt it, exactly like other browsers' built-in stores. Use a master password for stronger protection.
+- **Downloads**: files are saved to your download folder automatically, except executable types (`.exe`, `.msi`, `.bat`, `.ps1`, `.lnk`, …), which ask for confirmation first. At most *Simultaneous downloads* (Settings, default 3) run at once; the rest queue automatically, and network interruptions are retried up to 3 times. Large files can use Chromium's parallel downloading when the server supports `Range`.
+- **Debug log**: written to `logs/frame.log` in the data folder (rotated, URL query strings removed). Open it via Menu → *Open log folder*; turn it off in Settings.
+- **OS link handlers** (`mailto:`, `tel:`, `magnet:`…) open only after a genuine user click/keypress on the page (within ~1.5 s). Redirects and JavaScript-synthesised clicks (`link.click()`) are blocked, since they produce no real input event. Residual gap: a page can still delay a navigation by up to ~1.5 s after a real click made elsewhere on it.
+- **GPU / crashes**: on some Windows GPU drivers QtWebEngine can crash natively (an "access violation"). Turn off *Settings → Performance → Hardware acceleration / GPU* and restart. Native crashes leave a Python trace in `logs/crash.log`.
+- **Mini screen**: shows one video at a time and has no seek/next controls (use the tab for that). On sites with unusual player layouts parts of the page may remain visible; closing and reopening the mini screen re-detects the video.
+- **2FA codes** need an accurate system clock; a few seconds of drift is fine, a minute is not.
+- **Not a full browser replacement**: no extensions and no cross-device bookmark sync — good for personal use/experimentation, not yet ideal as a general user's daily-driver browser.
 
 ---
 
@@ -387,7 +456,7 @@ The fastest way to ask questions, suggest ideas, or report issues is through **G
 | **Latest release version** | `0.2.0` (see `pyproject.toml`) |
 | **Development status** | Actively developed (pre-1.0, not yet recommended for wide distribution to general users) |
 | **CI/Build** | GitHub Actions — test matrix across 3 OSes × 2 Python versions (see badge above) |
-| **Test coverage** | 5 core modules covered by unit tests (`adblock`, `permissions`, `store`, `suspend_manager`, `url_safety`) |
+| **Test coverage** | ~30 test files (`pytest -q`); UI-heavy parts (media card, mini screen, popups) are verified by hand |
 | **Supported platforms** | Windows 10+, macOS 11+, Linux (X11/Wayland) |
 
 ---

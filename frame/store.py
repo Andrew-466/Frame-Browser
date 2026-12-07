@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections import deque
@@ -58,14 +59,20 @@ class Store(QObject):
         self.permissions: dict[str, dict[str, str]] = {}
         self.settings: dict = {
             "search_engine": "Google",
-            "homepage": "https://www.google.com",
+            "homepage": "frame://newtab",
             "download_dir": str(Path.home() / "Downloads"),
-            "theme": "dark",
+            "max_concurrent_downloads": 3,
+            "theme": "dark",            # tampilan browser: dark | light
+            "newtab_anim": "auto",      # auto = animasi bawaan gaya tab baru
+            "newtab_theme": "auto",     # gaya halaman tab baru: auto = ikut browser
             "save_history": True,
             "restore_session": True,
             "clear_on_exit": False,
             "show_bookmark_bar": True,
             "adblock_enabled": True,
+            "adblock_auto_update": True,
+            "cosmetic_filter_enabled": True,
+            "adblock_easylist_url": "https://easylist.to/easylist/easylist.txt",
             "low_end_mode": False,
             "max_tabs": 30,
             "auto_suspend_tabs": True,
@@ -80,7 +87,19 @@ class Store(QObject):
             "restore_scroll": True,
             "suspend_skip_dirty_form": True,
             "aggressive_process_mode": True,
+            "hardware_acceleration": True,
             "restore_eager_count": 2,
+
+            # ── Memory log (frame.log) ─────────────────────────────
+            "memlog_enabled": True,
+            "memlog_interval_sec": 120,
+
+            # ── Utilities ──────────────────────────────────────────
+            "translate_target": "id",
+            "translate_engine": "google",   # google | server | offline
+            "translate_server": "",   # kosong = Google; URL = LibreTranslate
+            "color_format": "hex",
+            "sidebar_utils": ["translate", "note", "picker", "ruler"],   # maks. 6, bisa diganti
 
             # ── Window glow ────────────────────────────────────────
             # "off" | "static" | "rgb"
@@ -95,6 +114,11 @@ class Store(QObject):
             "window_glow_light_style": "solid",
             "window_glow_light_sat": 0.95,
             "window_glow_light_lightness": 0.32,
+
+            # ── Password Manager ───────────────────────────────────
+            "password_manager_enabled": True,
+            "password_manager_remember": False,
+            "password_manager_autolock_sec": 300,
         }
 
         self._timer = QTimer(self)
@@ -145,6 +169,11 @@ class Store(QObject):
             raw_perms = nested_perms
 
         self.settings.update(settings_blob)
+        t = self.settings.get("theme")
+        if t not in ("dark", "light"):      # tema lama: sekarang hanya untuk tab baru
+            if "newtab_theme" not in settings_blob:
+                self.settings["newtab_theme"] = t
+            self.settings["theme"] = "light" if t in ("paper", "rose") else "dark"
         self.permissions = self._sanitize_permissions(raw_perms or {})
 
     def save(self) -> None:
@@ -161,7 +190,10 @@ class Store(QObject):
         }
         try:
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, indent=2), "utf-8")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(payload, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
             tmp.replace(self.path)
         except OSError as exc:
             log.error("Failed to save data to %s: %s", self.path, exc)

@@ -9,9 +9,14 @@ description = "Browser ringan berbasis PyQt6 WebEngine"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+
 dependencies = [
     "PyQt6>=6.6",
     "PyQt6-WebEngine>=6.6",
+    "cryptography>=42.0",
+    "argon2-cffi>=23.1",
+    "tldextract>=5.1",
+    "psutil>=5.9",
 ]
 
 [project.optional-dependencies]
@@ -25,7 +30,7 @@ frame = "frame.__main__:main"
 include = ["frame*"]
 
 [tool.setuptools.package-data]
-frame = ["data/*.txt", "data/*.json", "data/*.png"]
+frame = ["data/*.txt", "data/*.json", "data/*.js", "data/*.png", "data/icons/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

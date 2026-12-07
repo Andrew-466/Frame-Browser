@@ -5,9 +5,10 @@ New Tab page cards come from **bookmarks** (user-curated), not history.
 from __future__ import annotations
 
 import html as html_mod
+import json
 from urllib.parse import urlparse
 
-from PyQt6.QtCore import QBuffer, QIODevice, QUrl
+from PyQt6.QtCore import QBuffer, QIODevice
 from PyQt6.QtWebEngineCore import (
     QWebEngineUrlRequestJob,
     QWebEngineUrlScheme,
@@ -15,7 +16,7 @@ from PyQt6.QtWebEngineCore import (
 )
 
 from .core import SCHEME, SEARCH_ENGINES
-from .theme import THEMES
+from .theme import NEWTAB_ANIMS, THEMES, is_light as _is_light
 
 
 def register_scheme() -> None:
@@ -34,34 +35,28 @@ def register_scheme() -> None:
 # ══════════════════════════════════════════════════════════════════════
 def _newtab_css(theme: str) -> str:
     c = THEMES.get(theme, THEMES["dark"])
-    is_light = theme == "light"
+    is_light = _is_light(theme)
 
     if is_light:
-        page_bg = (
-            "radial-gradient(1200px 700px at 50% -20%, #ffffff 0%, "
-            f"{c['bg']} 45%, #e4e7ea 100%)"
-        )
+        page_bg = c["bg"]
         card_bg = "rgba(255, 255, 255, 0.72)"
         card_border = "rgba(0, 0, 0, 0.06)"
         card_hover = "#ffffff"
         input_bg = "#ffffff"
         shadow = "0 4px 24px -10px rgba(0, 0, 0, 0.12)"
-        glow = "rgba(26, 115, 232, 0.22)"
-        accent_2 = "#0d5bcf"
-        fav_text = "#ffffff"
+        accent_2 = {"light": "#0d5bcf"}.get(theme, c["accent_hover"])
+        fav_text = c["check_fg"]
+        snow = "#9aa3ad"
     else:
-        page_bg = (
-            "radial-gradient(1200px 700px at 50% -20%, #2b3a55 0%, "
-            "#1a1c20 55%, #0f1012 100%)"
-        )
+        page_bg = c["bg"]
         card_bg = "rgba(255, 255, 255, 0.045)"
         card_border = "rgba(255, 255, 255, 0.08)"
         card_hover = "rgba(255, 255, 255, 0.09)"
         input_bg = "rgba(255, 255, 255, 0.05)"
         shadow = "0 4px 24px -10px rgba(0, 0, 0, 0.55)"
-        glow = "rgba(138, 180, 248, 0.32)"
-        accent_2 = "#5b8def"
-        fav_text = "#17181a"
+        accent_2 = {"dark": "#5b8def"}.get(theme, c["accent_hover"])
+        fav_text = "#17181a" if theme == "dark" else c["check_fg"]
+        snow = "#ffffff"
 
     return f"""
     :root {{
@@ -77,12 +72,21 @@ def _newtab_css(theme: str) -> str:
         --card-hover: {card_hover};
         --input-bg: {input_bg};
         --shadow: {shadow};
-        --glow: {glow};
+        --snow: {snow};
     }}
 
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
 
     html, body {{ height: 100%; }}
+
+    #bg {{
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+    }}
+    body > :not(#bg):not(script) {{ position: relative; z-index: 1; }}
 
     body {{
         min-height: 100vh;
@@ -103,10 +107,11 @@ def _newtab_css(theme: str) -> str:
         font-weight: 800;
         letter-spacing: -2.5px;
         color: var(--text);
-        animation: fadeDown 0.5s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+        animation: fadeDown 0.5s cubic-bezier(0.16, 1, 0.3, 1) backwards,
+                   float 4s ease-in-out infinite;
         user-select: none;
     }}
-    .logo .dot {{ color: var(--accent); }}
+    .logo .mark {{ color: var(--accent); }}
 
     form {{
         width: min(640px, 92vw);
@@ -133,7 +138,7 @@ def _newtab_css(theme: str) -> str:
 
     input[type=text]:focus {{
         border-color: var(--accent);
-        box-shadow: 0 0 0 4px var(--glow), var(--shadow);
+        box-shadow: var(--shadow);
         transform: translateY(-1px);
     }}
 
@@ -142,6 +147,8 @@ def _newtab_css(theme: str) -> str:
         grid-template-columns: repeat(4, 1fr);
         gap: 14px;
         width: min(640px, 92vw);
+        animation: fadeUp 0.5s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+        animation-delay: calc(0.18s);
     }}
 
     @media (max-width: 640px) {{
@@ -174,7 +181,7 @@ def _newtab_css(theme: str) -> str:
         background: var(--card-hover);
         border-color: var(--accent);
         transform: translateY(-4px);
-        box-shadow: 0 14px 32px -12px var(--glow);
+        box-shadow: var(--shadow);
     }}
 
     .card:active {{ transform: translateY(-2px); }}
@@ -191,7 +198,6 @@ def _newtab_css(theme: str) -> str:
         font-weight: 700;
         font-size: 20px;
         letter-spacing: -0.5px;
-        box-shadow: 0 6px 16px -6px var(--glow);
         transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
     }}
 
@@ -269,9 +275,15 @@ def _newtab_css(theme: str) -> str:
         to   {{ opacity: 1; transform: translateY(0); }}
     }}
 
+    @keyframes float {{
+        0%   {{ transform: translateY(0); }}
+        50%  {{ transform: translateY(-6px); }}
+        100% {{ transform: translateY(0); }}
+    }}
+
     @media (prefers-reduced-motion: reduce) {{
         .logo, form, .card, .empty, .hint {{ animation: none !important; }}
-        .card, .fav {{ transition: none !important; }}
+        .card, .fav {{ transition: none !important; animation: none !important; }}
     }}
     """
 
@@ -304,7 +316,12 @@ def _initial(site: dict) -> str:
 
 
 def render_newtab(store) -> str:
-    theme = store.settings.get("theme", "dark")
+    theme = store.settings.get("newtab_theme", "auto")      # gaya tab baru
+    if theme not in THEMES:
+        theme = store.settings.get("theme", "dark")
+    anim = store.settings.get("newtab_anim", "auto")
+    if anim not in NEWTAB_ANIMS:
+        anim = THEMES[theme].get("anim", "snow")
     engine_name = store.settings.get("search_engine", "Google")
     engine = SEARCH_ENGINES.get(engine_name, SEARCH_ENGINES["Google"])
 
@@ -344,7 +361,8 @@ def render_newtab(store) -> str:
 <style>{_newtab_css(theme)}</style>
 </head>
 <body>
-  <div class="logo">Frame<span class="dot">.</span></div>
+  <canvas id="bg"></canvas>
+  <div class="logo">Frame<span class="mark">.</span></div>
   <form action="{engine['action']}" method="get">
     <input type="text" name="{engine['param']}"
            placeholder="Search with {html_mod.escape(engine_name)} or type a URL"
@@ -360,6 +378,95 @@ def render_newtab(store) -> str:
     &nbsp;·&nbsp;
     <kbd>Ctrl+J</kbd> downloads
   </p>
+<script>
+(function() {{
+  var cv = document.getElementById('bg'), cx = cv.getContext('2d');
+  var mode = '{anim}';     // snow | rain | rise | stars | grid | drift | none
+  if (mode === 'none') {{ cv.style.display = 'none'; return; }}
+  var color = getComputedStyle(document.documentElement)
+    .getPropertyValue(mode === 'rain' || mode === 'rise' ? '--accent' : '--snow').trim();
+  var still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var W, H, dots = [];
+  function vyOf(d) {{
+    if (mode === 'rain') return 4 + d.r * 1.6;
+    if (mode === 'rise') return -(0.2 + d.r * 0.12);
+    if (mode === 'stars' || mode === 'grid') return 0;
+    if (mode === 'drift') return 0.05 + d.r * 0.05;
+    return d.r * 0.22;               // salju: besar = lebih dekat = lebih cepat
+  }}
+  function size() {{
+    var r = devicePixelRatio || 1;
+    W = innerWidth; H = innerHeight;
+    cv.width = W * r; cv.height = H * r;
+    cx.setTransform(r, 0, 0, r, 0, 0);
+    if (mode === 'grid') {{               // kisi titik, berdenyut bergelombang
+      dots = [];
+      for (var gy = 20; gy < H; gy += 40) for (var gx = 20; gx < W; gx += 40)
+        dots.push({{x: gx, y: gy, r: 2, vx: 0, vy: 0, ph: (gx + gy) / 90, a: 1}});
+      return;
+    }}
+    var n = mode === 'stars' ? Math.min(180, Math.round(W * H / 7000))
+          : mode === 'rain' ? Math.min(90, Math.round(W * H / 16000))
+          : Math.min(140, Math.round(W * H / 9000));
+    while (dots.length < n) dots.push({{
+      x: Math.random() * W, y: Math.random() * H,
+      r: 1.5 + Math.random() * 2.5,   // sisi kotak (px)
+      vx: (Math.random() - 0.5) * 0.3, vy: 0, ph: Math.random() * 6.28,
+      a: 0.3 + Math.random() * 0.5
+    }});
+    dots.length = n;
+    dots.forEach(function(d) {{
+      d.vy = vyOf(d);
+      if (mode === 'rain' || mode === 'stars') d.vx = 0;
+      else if (mode === 'drift') d.vx = 0.5 + d.r * 0.25;     // tertiup angin ke kanan
+    }});
+  }}
+  // Kotak memudar saat mendekati konten (teks tak punya latar) dan hilang di belakangnya.
+  var FADE = 48;
+  var blockers = document.querySelectorAll('.logo, form, .empty, .grid, .hint');
+  var rects = [];
+  function measure() {{   // sekali per frame, bukan per titik
+    rects = Array.prototype.map.call(blockers, function(b) {{
+      return b.getBoundingClientRect();
+    }});
+  }}
+  function visibility(d) {{
+    var v = 1;
+    for (var i = 0; i < rects.length; i++) {{
+      var r = rects[i];
+      var dx = Math.max(r.left - (d.x + d.r), d.x - r.right, 0);
+      var dy = Math.max(r.top - (d.y + d.r), d.y - r.bottom, 0);
+      v = Math.min(v, Math.sqrt(dx * dx + dy * dy) / FADE);
+    }}
+    return v;
+  }}
+  function draw() {{
+    cx.clearRect(0, 0, W, H);
+    measure();
+    cx.fillStyle = color;
+    var t = performance.now();
+    for (var i = 0; i < dots.length; i++) {{
+      var d = dots[i];
+      if (!still) {{
+        d.x += d.vx; d.y += d.vy;
+        if (d.y > H + 12) {{ d.y = -12; d.x = Math.random() * W; }}
+        else if (d.y < -12) {{ d.y = H + 12; d.x = Math.random() * W; }}
+        if (d.x < -4) d.x = W + 4; else if (d.x > W + 4) d.x = -4;
+      }}
+      var a = d.a;
+      if (mode === 'stars') a *= 0.55 + 0.45 * Math.sin(t / 700 + d.ph);   // berkelip
+      else if (mode === 'rain') a *= 0.6;
+      else if (mode === 'grid') a = 0.08 + 0.35 * (0.5 + 0.5 * Math.sin(t / 900 + d.ph));
+      cx.globalAlpha = a * visibility(d);
+      if (mode === 'rain') cx.fillRect(d.x, d.y, 1, 6 + d.r * 3);          // garis jatuh
+      else cx.fillRect(d.x, d.y, d.r, d.r);
+    }}
+    if (!still) requestAnimationFrame(draw);
+  }}
+  size(); draw();
+  addEventListener('resize', function() {{ size(); if (still) draw(); }});
+}})();
+</script>
 </body>
 </html>"""
 
@@ -367,6 +474,73 @@ def render_newtab(store) -> str:
 # ══════════════════════════════════════════════════════════════════════
 #  frame://version page
 # ══════════════════════════════════════════════════════════════════════
+def render_notes(store) -> str:
+    """frame://notes — penampil catatan (baca saja); sunting lewat Tools ▸ Quick note."""
+    from .noteio import list_notes, notes_dir, read_note
+
+    theme = store.settings.get("theme", "dark")
+    c = THEMES.get(theme, THEMES["dark"])
+    notes = [{"title": t, "text": read_note(p)}
+             for p, t in list_notes(notes_dir(store.dir))]
+    data = json.dumps(notes).replace("<", "\\u003c")     # aman di dalam <script>
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Frame · Notes</title>
+<style>
+  body {{ margin:0; display:flex; height:100vh; background:{c["bg"]}; color:{c["text"]};
+         font:15px/1.6 system-ui,sans-serif; }}
+  #side {{ width:260px; flex:none; border-right:1px solid {c["border"]}; background:{c["bg_light"]};
+          display:flex; flex-direction:column; }}
+  #q {{ margin:12px; padding:8px 10px; border-radius:8px; border:1px solid {c["border"]};
+       background:{c["bg"]}; color:{c["text"]}; outline:none; }}
+  #list {{ overflow:auto; flex:1; }}
+  #list div {{ padding:10px 16px; cursor:pointer; white-space:nowrap; overflow:hidden;
+              text-overflow:ellipsis; }}
+  #list div:hover {{ background:{c["bg_lighter"]}; }}
+  #list div.on {{ background:{c["bg_lighter"]}; box-shadow:inset 3px 0 {c["accent"]}; }}
+  #view {{ flex:1; overflow:auto; padding:32px 48px; max-width:760px; }}
+  #empty {{ color:{c["text_dim"]}; }}
+  h1,h2,h3 {{ margin:.8em 0 .3em; }} code {{ background:{c["bg_lighter"]}; padding:1px 5px; border-radius:4px; }}
+  .hint {{ color:{c["text_dim"]}; font-size:12px; margin-top:32px; }}
+</style></head><body>
+<div id="side"><input id="q" placeholder="Search notes…"><div id="list"></div></div>
+<div id="view"></div>
+<script id="data" type="application/json">{data}</script>
+<script>
+var notes = JSON.parse(document.getElementById('data').textContent), cur = 0;
+function esc(s) {{ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }}
+function inl(s) {{
+  s = esc(s).replace(/\\\\([\\\\`*_{{}}\\[\\]()#+\\-.!|>~])/g, function(m, ch) {{ return '&#' + ch.charCodeAt(0) + ';'; }});
+  return s.replace(/\\*\\*(.+?)\\*\\*/g,'<b>$1</b>').replace(/\\*(.+?)\\*/g,'<i>$1</i>').replace(/`(.+?)`/g,'<code>$1</code>');
+}}
+function md(t) {{
+  var out = [], list = null, m;
+  function close() {{ if (list) {{ out.push('</' + list + '>'); list = null; }} }}
+  t.split('\\n').forEach(function(l) {{
+    if ((m = l.match(/^(#{{1,3}})\\s+(.*)/))) {{ close(); out.push('<h' + m[1].length + '>' + inl(m[2]) + '</h' + m[1].length + '>'); }}
+    else if ((m = l.match(/^\\s*[-*+]\\s+(.*)/))) {{ if (list != 'ul') {{ close(); out.push('<ul>'); list = 'ul'; }} out.push('<li>' + inl(m[1]) + '</li>'); }}
+    else if ((m = l.match(/^\\s*\\d+[.)]\\s+(.*)/))) {{ if (list != 'ol') {{ close(); out.push('<ol>'); list = 'ol'; }} out.push('<li>' + inl(m[1]) + '</li>'); }}
+    else if (!l.trim()) close();
+    else {{ close(); out.push('<p>' + inl(l) + '</p>'); }}
+  }});
+  close(); return out.join('');
+}}
+function draw() {{
+  var q = document.getElementById('q').value.toLowerCase(), list = document.getElementById('list');
+  list.innerHTML = '';
+  notes.forEach(function(n, i) {{
+    if (q && (n.title + ' ' + n.text).toLowerCase().indexOf(q) < 0) return;
+    var d = document.createElement('div'); d.textContent = n.title;
+    if (i == cur) d.className = 'on';
+    d.onclick = function() {{ cur = i; draw(); }}; list.appendChild(d);
+  }});
+  document.getElementById('view').innerHTML = notes.length
+    ? md(notes[cur].text) + '<p class="hint">Read-only view. Edit in Tools ▸ Quick note, then reload this page.</p>'
+    : '<p id="empty">No notes yet. Create one from Tools ▸ Quick note.</p>';
+}}
+document.getElementById('q').oninput = draw; draw();
+</script></body></html>"""
+
+
 def render_version(store) -> str:
     """frame://version — app + Chromium version + active flags.
 
@@ -476,6 +650,8 @@ class InternalSchemeHandler(QWebEngineUrlSchemeHandler):
             body = render_newtab(self.store)
         elif host == "version":
             body = render_version(self.store)
+        elif host == "notes":
+            body = render_notes(self.store)
         else:
             body = (
                 "<html><body style='font-family:sans-serif;padding:48px;'>"

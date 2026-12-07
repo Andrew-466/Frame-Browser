@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import (
-    QEasingCurve, QPropertyAnimation, Qt, QTimer, pyqtProperty,
+    QEasingCurve, QPropertyAnimation, Qt, QTimer,
 )
 from PyQt6.QtWidgets import (
     QGraphicsOpacityEffect, QHBoxLayout, QLabel, QWidget,
 )
 
-from .theme import THEMES
+from .theme import current_colors
 
 
 class Toast(QWidget):
@@ -22,6 +22,7 @@ class Toast(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setObjectName("Toast")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)  # tanpa ini kotak tidak digambar
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 10, 14, 10)
@@ -66,16 +67,12 @@ class Toast(QWidget):
         self._hide_timer.start(self._duration)
 
     def _apply_style(self) -> None:
-        store = getattr(self.parent().window(), "store", None)
-        theme_name = "dark"
-        if store is not None:
-            theme_name = store.settings.get("theme", "dark")
-        c = THEMES.get(theme_name, THEMES["dark"])
+        c = current_colors()
         self.setStyleSheet(
             f"""
             QWidget#Toast {{
-                background-color: {c['bg_light']};
-                border: 1px solid {c['border']};
+                background-color: {c['toolbar']};
+                border: 1px solid {c['accent']};
                 border-radius: 10px;
             }}
             QWidget#Toast QLabel {{ color: {c['text']}; }}

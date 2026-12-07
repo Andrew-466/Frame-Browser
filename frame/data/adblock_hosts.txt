@@ -77,3 +77,23 @@ mathtag.com
 media.net
 tidaltv.com
 tribalfusion.com
+
+# Popup / popunder / redirect networks (sumber utama redirect ke web lain)
+popads.net
+popcash.net
+propellerads.com
+exoclick.com
+exosrv.com
+juicyads.com
+clickadu.com
+hilltopads.net
+adsterra.com
+adcash.com
+onclickads.net
+trafficjunky.com
+admaven.com
+ad-maven.com
+adspyglass.com
+mgid.com
+revcontent.com
+zedo.com

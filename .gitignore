@@ -22,6 +22,9 @@ venv/
 env/
 ENV/
 
+# Claude Code (pengaturan lokal)
+.claude/
+
 # IDE
 .idea/
 .vscode/
@@ -37,3 +40,14 @@ desktop.ini
 frame_data.json
 frame_data.json.tmp
 filters.txt
+# Backup
+*.bak
+
+# Data pribadi Frame (biasanya di %APPDATA%, tapi jaga-jaga)
+vault.json
+vault.json.tmp
+*.framebak
+quick_note.txt
+*.log
+*.log.*
+.env

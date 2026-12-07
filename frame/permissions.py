@@ -27,8 +27,7 @@ from collections.abc import Callable
 from PyQt6.QtCore import QObject, Qt, QUrl
 from PyQt6.QtWebEngineCore import QWebEnginePage
 from PyQt6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QCheckBox, QDialog, QDialogButtonBox, QLabel,
     QVBoxLayout, QWidget,
 )
 
@@ -332,83 +331,3 @@ class PermissionManager(QObject):
 # ══════════════════════════════════════════════════════════════════════
 #  Manage stored permissions (dipanggil dari Settings)
 # ══════════════════════════════════════════════════════════════════════
-class PermissionsDialog(QDialog):
-    """List & revoke stored per-site permissions."""
-
-    def __init__(self, store: Store, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.store = store
-        self.setWindowTitle("Site Permissions")
-        self.resize(600, 460)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(10)
-
-        header = QLabel(
-            "Sites you have granted or denied permissions to. "
-            "Removing an entry will cause the prompt to appear again "
-            "next time."
-        )
-        header.setWordWrap(True)
-        lay.addWidget(header)
-
-        self.list = QListWidget()
-        lay.addWidget(self.list, 1)
-
-        row = QHBoxLayout()
-        revoke_btn = QPushButton("Revoke selected")
-        revoke_btn.clicked.connect(self._revoke_selected)
-        clear_btn = QPushButton("Clear all")
-        clear_btn.clicked.connect(self._clear_all)
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        row.addWidget(revoke_btn)
-        row.addWidget(clear_btn)
-        row.addStretch(1)
-        row.addWidget(close_btn)
-        lay.addLayout(row)
-
-        self.refresh()
-
-    def refresh(self) -> None:
-        self.list.clear()
-        data = self.store.all_permissions()
-        for origin in sorted(data.keys()):
-            for feature, policy in sorted(data[origin].items()):
-                label = (
-                    f"{origin}  —  "
-                    f"{FEATURE_DISPLAY.get(feature, feature)}: "
-                    f"{policy}"
-                )
-                item = QListWidgetItem(label)
-                item.setData(
-                    Qt.ItemDataRole.UserRole, (origin, feature)
-                )
-                self.list.addItem(item)
-        if self.list.count() == 0:
-            self.list.addItem(
-                QListWidgetItem("No stored permissions.")
-            )
-
-    def _revoke_selected(self) -> None:
-        item = self.list.currentItem()
-        if not item:
-            return
-        data = item.data(Qt.ItemDataRole.UserRole)
-        if not (isinstance(data, tuple) and len(data) == 2):
-            return
-        origin, feature = data
-        self.store.clear_permission(origin, feature)
-        self.refresh()
-
-    def _clear_all(self) -> None:
-        if not self.store.all_permissions():
-            return
-        if QMessageBox.question(
-            self,
-            "Clear all permissions",
-            "Remove all stored site permission decisions?",
-        ) == QMessageBox.StandardButton.Yes:
-            self.store.clear_all_permissions()
-            self.refresh()

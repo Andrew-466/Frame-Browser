@@ -63,6 +63,9 @@ class SuspendManager:
         self._suspended: WeakKeyDictionary = WeakKeyDictionary()
         self._last_active: WeakKeyDictionary = WeakKeyDictionary()
         self._pinned: WeakSet = WeakSet()
+        # Opsional: objek dengan before_suspend(tab)->ctx / after_suspend(ctx)
+        # (dipakai MemoryMonitor). Kegagalan hook tidak boleh menggagalkan suspend.
+        self.memory_hook = None
 
     # ── Query ───────────────────────────────────────────────────────
     def is_suspended(self, tab) -> bool:
@@ -76,12 +79,6 @@ class SuspendManager:
             return None
         data = self._suspended.get(tab)
         return data[0] if data else None
-
-    def suspended_title(self, tab) -> str | None:
-        if tab is None:
-            return None
-        data = self._suspended.get(tab)
-        return data[1] if data else None
 
     def is_whitelisted(self, url: str) -> bool:
         try:
@@ -130,24 +127,6 @@ class SuspendManager:
             self._pinned.discard(tab)
     
         # ── Lazy preload (session restore) ──────────────────────────────
-    def suspend_preload(self, tab, url: str, title: str) -> bool:
-        """Register a tab as suspended WITHOUT ever loading its URL.
-
-        Used for lazy session restore: the tab appears in the strip, but
-        its URL is only fetched when the user clicks it. Different from
-        `_do_suspend_tab`, which suspends a tab that had already loaded.
-
-        Return True on success.
-        """
-        if not self._tab_alive(tab):
-            return False
-        try:
-            tab.view.setUrl(QUrl("about:blank"))
-        except RuntimeError:
-            return False
-        self._suspended[tab] = (url, title, None)
-        return True
-
     # ── Whitelist ───────────────────────────────────────────────────
     def toggle_whitelist(self, url: str) -> tuple[bool, str]:
         try:
@@ -207,8 +186,7 @@ class SuspendManager:
             return False
         return True
 
-    def _do_suspend_tab(self, tab) -> tuple[str, str, int | None] | None:
-        """Suspend without additional checks. Returns (url, title, scroll_y)."""
+    def _do_suspend_tab(self, tab) -> tuple | None:
         if not self._tab_alive(tab):
             return None
         url = tab.view.url().toString()
@@ -221,15 +199,28 @@ class SuspendManager:
                 scroll_y = int(pos.y()) if pos else None
             except (AttributeError, RuntimeError):
                 scroll_y = None
-
-        self._suspended[tab] = (url, title, scroll_y)
+        try:
+            favicon = tab.view.icon()
+        except (AttributeError, RuntimeError):
+            favicon = None
+        self._suspended[tab] = (url, title, scroll_y, favicon)
+        ctx = None
+        if self.memory_hook is not None:
+            try:
+                ctx = self.memory_hook.before_suspend(tab)
+            except Exception as exc:  # noqa: BLE001 - jangan ganggu suspend
+                log.debug("memory_hook.before_suspend: %s", exc)
         try:
             tab.view.setUrl(QUrl("about:blank"))
         except RuntimeError:
-            # Tab deleted between check and setUrl — roll back state.
             self._suspended.pop(tab, None)
             return None
-        return url, title, scroll_y
+        if ctx is not None:
+            try:
+                self.memory_hook.after_suspend(ctx)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("memory_hook.after_suspend: %s", exc)
+        return url, title, scroll_y, favicon
 
     def suspend_tab(
         self, tab, *, manual: bool = False
@@ -320,7 +311,11 @@ class SuspendManager:
         data = self._suspended.pop(tab, None)
         if data is None:
             return None
-        url, _title, scroll_y = data
+        # Support 3-tuple (compat) & 4-tuple (dengan favicon)
+        if len(data) >= 4:
+            url, _title, scroll_y, _favicon = data[:4]
+        else:
+            url, _title, scroll_y = data[:3]
         tab.view.setUrl(QUrl(url))
         return url, scroll_y
 
@@ -339,22 +334,6 @@ class SuspendManager:
                 continue
             if now - self._last_active.get(tab, now) > timeout:
                 out.append(tab)
-        return out
-
-    def idle_indices(self, timeout: float) -> list[int]:
-        """Compat: idle tab indices. Prefer `idle_tabs()`."""
-        cur = self.tabs.currentWidget()
-        now = time.time()
-        out: list[int] = []
-        for i in range(self.tabs.count()):
-            tab = self.tabs.widget(i)
-            if tab is None or tab is cur or self.is_suspended(tab):
-                continue
-            url = tab.view.url().toString()
-            if self.is_whitelisted(url) or self.is_pinned(tab):
-                continue
-            if now - self._last_active.get(tab, now) > timeout:
-                out.append(i)
         return out
 
     def suspendable_now(self) -> tuple[list[int], int]:

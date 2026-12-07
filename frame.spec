@@ -12,6 +12,9 @@ frame_data = [
     (str(frame_dir / "data" / "adblock_hosts.txt"), "frame/data"),
     (str(frame_dir / "data" / "id.json"), "frame/data"),
     (str(frame_dir / "data" / "ikon.png"), "frame/data"),
+    (str(frame_dir / "data" / "autofill.js"), "frame/data"),
+    (str(frame_dir / "data" / "qwebchannel.js"), "frame/data"),
+    (str(frame_dir / "data" / "icons"), "frame/data/icons"),
 ]
 
 # ── Hidden imports — HANYA yang benar-benar dipakai ───────────────

@@ -13,53 +13,86 @@ from PyQt6.QtCore import QTimer, Qt, QUrl
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from .core import (
-    APP_NAME, LOW_END_FLAGS, NORMAL_FLAGS, detect_total_ram_gb,
-    i18n_load, log, pre_init_should_use_low_end, tr,
+    APP_NAME, _read_settings_raw, build_chromium_flags, detect_total_ram_gb,
+    i18n_load, log, normalize_cli_url, pre_init_should_use_low_end,
+    setup_file_logging, tr,
 )
 from .internal import register_scheme
 from .singleton import start_server, try_forward_to_existing
 
 
-# Module-level reference — jaga lifecycle QLocalServer supaya tidak
-# di-GC saat main() return (server harus hidup selama event loop).
 _singleton_server = None
+_crash_file = None      # tetap terbuka selama proses hidup agar faulthandler bisa menulis
 
 
 def _extract_urls_from_argv() -> list[str]:
-    """Ambil URL dari sys.argv[1:], filter flag Qt/Chromium.
-
-    Windows: kalau Frame terdaftar sebagai handler URL, OS memanggil
-    `frame.exe "https://..."` — URL jadi argv[1].
-    """
     out: list[str] = []
     for arg in sys.argv[1:]:
         if not arg or arg.startswith("-"):
             continue
-        out.append(arg)
+        # Path file lokal → file:// (di-resolve di proses pengirim).
+        out.append(normalize_cli_url(arg))
     return out
+
+
+def _init_file_logging(enabled: bool) -> None:
+    """Log ke file (Menu -> Open log folder) + banner versi + crash log."""
+    if not enabled:
+        return
+    path = setup_file_logging()
+    if path is None:
+        return
+    import platform
+    from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+    from . import __version__
+    log.info(
+        "=== Frame %s | Python %s | PyQt %s | Qt %s | %s ===",
+        __version__, platform.python_version(), PYQT_VERSION_STR,
+        QT_VERSION_STR, platform.platform(),
+    )
+
+    # Crash native (Qt/Chromium) tidak lewat excepthook: tulis jejak Python-nya ke crash.log.
+    global _crash_file
+    try:
+        import faulthandler
+        from .core import log_dir
+        _crash_file = open(log_dir() / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(_crash_file, all_threads=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log.debug("faulthandler tidak aktif: %s", exc)
+
+    previous = sys.excepthook
+
+    def _hook(exc_type, exc, tb):
+        log.error("Uncaught exception", exc_info=(exc_type, exc, tb))
+        previous(exc_type, exc, tb)
+
+    sys.excepthook = _hook
 
 
 def main() -> int:
     global _singleton_server
 
     low_end = pre_init_should_use_low_end()
-    flags = LOW_END_FLAGS if low_end else NORMAL_FLAGS
+
+    settings = _read_settings_raw()
+    _init_file_logging(bool(settings.get("debug_log", True)))
+    flags = build_chromium_flags(
+        low_end=low_end,
+        aggressive_process=bool(settings.get("aggressive_process_mode", True)),
+        disable_gpu=not settings.get("hardware_acceleration", True),
+    )
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", flags)
     log.info("Mode: %s", "LOW POWER" if low_end else "Normal")
 
     urls_from_cli = _extract_urls_from_argv()
 
-    # Coba teruskan ke instance yang sudah berjalan.
-    # Overhead: QtWebEngine sudah di-import di atas (wajib sebelum
-    # QApplication), jadi "exit instan" belum tercapai — tapi tetap
-    # jauh lebih baik dari bikin window kedua.
     if try_forward_to_existing(urls_from_cli):
-        log.info("URL diteruskan ke instance yang sudah berjalan.")
+        log.info("URL forwarded to running instance.")
         return 0
 
     register_scheme()
 
-    # Qt6 Hi-DPI rounding — pertahankan DPR non-integer (1.25, 1.5, dst.).
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -80,10 +113,40 @@ def main() -> int:
         except (AttributeError, RuntimeError) as exc:
             log.debug("Cannot disable UI animations: %s", exc)
 
+    # Mulai server IPC lebih dulu; URL yang datang sebelum window siap
+    # ditampung lalu dibuka setelah window ada.
+    holder: dict = {"window": None, "pending": []}
+
+    def _on_external_urls(new_urls: list[str]) -> None:
+        window = holder["window"]
+        if window is None:
+            holder["pending"].extend(new_urls)
+            return
+        for u in new_urls:
+            window.add_new_tab(QUrl(u), "New Tab", switch=True)
+        window.raise_()
+        window.activateWindow()
+
+    def _raise_window() -> None:
+        window = holder["window"]
+        if window is None:
+            return
+        if window.isMinimized():
+            window.showNormal()
+        window.raise_()
+        window.activateWindow()
+
+    _singleton_server = start_server(_on_external_urls, _raise_window)
+    if not _singleton_server.listening:
+        # Kalah balapan: instance lain memegang socket → teruskan & keluar.
+        if try_forward_to_existing(urls_from_cli):
+            log.info("URL forwarded to running instance (race).")
+            return 0
+        log.warning("Single-instance IPC tidak aktif; lanjut tanpa IPC.")
+
     from .main_window import MainWindow
     window = MainWindow(pre_init_low_end=low_end)
 
-    # Kalau ada URL dari CLI, ganti new tab default dengan URL itu.
     if urls_from_cli:
         while window.tabs.count():
             window.tabs.removeTab(0)
@@ -92,16 +155,10 @@ def main() -> int:
         if window.tabs.count():
             window.tabs.setCurrentIndex(0)
 
-    # Start IPC server — terima URL dari instance berikutnya.
-    def _on_external_urls(new_urls: list[str]) -> None:
-        for u in new_urls:
-            window.add_new_tab(QUrl(u), "New Tab", switch=True)
-        # Bawa window ke depan — user klik link dari aplikasi lain,
-        # ekspektasinya Frame muncul.
-        window.raise_()
-        window.activateWindow()
-
-    _singleton_server = start_server(_on_external_urls)
+    holder["window"] = window
+    if holder["pending"]:
+        _on_external_urls(holder.pop("pending"))
+        holder["pending"] = []
 
     if low_end:
         ram = detect_total_ram_gb()
@@ -111,10 +168,8 @@ def main() -> int:
             ))
 
     window.show()
-
     exit_code = app.exec()
 
-    # Cleanup IPC socket sebelum exit.
     if _singleton_server is not None:
         _singleton_server.close()
         _singleton_server = None
